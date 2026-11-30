@@ -1,149 +1,64 @@
 import math
-from typing import Sequence, Tuple
 
-import mne
 import numpy as np
+
+def make_base_epochs(raw_recordings, recording_labels, epoch_length, samp_freq):
+    """Original non-overlapping epochs as (recording, start, stop, label).
+    The train / validation / test split is done on these epochs."""
+    win = int(round(epoch_length * samp_freq))
+    epochs = []
+    for rec, (raw, label) in enumerate(zip(raw_recordings, recording_labels)):
+        for start in range(0, raw.n_times - win + 1, win):
+            epochs.append((rec, start, start + win, int(label)))
+    return epochs
 
 
 def class_dependent_sliding_window_augmentation(
-    raw_recordings: Sequence[mne.io.BaseRaw],
-    recording_labels: Sequence[int],
-    epoch_length: float,
-    samp_freq: float,
-    overlap_non_stress: float = 0.20,
-    overlap_stress: float = 0.40,
-    output_order: str = "channels_first",
-) -> Tuple[np.ndarray, np.ndarray]:
+    raw_recordings,
+    recording_labels,
+    train_epochs,
+    epoch_length,
+    samp_freq,
+    overlap_non_stress=0.60,
+    overlap_stress=0.87,
+    output_order="time_first",
+):
     """
-    Generate class-dependent overlapping EEG epochs.
+    Class-dependent sliding-window augmentation (Algorithm 1), intra-subject split.
 
-    This function must be applied only to training recordings or
-    training-only signal portions. Validation and test data should
-    remain original and non-overlapping.
+    Augmented windows are taken only from the training part of each recording,
+    so no training window shares a sample with a validation or test epoch.
+    The training epochs themselves are also kept. Validation and test data
+    stay original and non-overlapping.
     """
+    win = int(round(epoch_length * samp_freq))
 
-    if len(raw_recordings) != len(recording_labels):
-        raise ValueError(
-            "raw_recordings and recording_labels must have equal lengths."
-        )
+    # 1) training regions: neighbouring training epochs of a recording form one stretch
+    regions = {}
+    for rec, start, stop, label in sorted(train_epochs):
+        r = regions.setdefault(rec, [])
+        if r and start <= r[-1][1]:
+            r[-1][1] = max(r[-1][1], stop)
+        else:
+            r.append([start, stop])
 
-    if output_order not in {"channels_first", "time_first"}:
-        raise ValueError(
-            "output_order must be 'channels_first' or 'time_first'."
-        )
+    # 2) sliding windows with the overlap of the recording's class,
+    #    kept only if the whole window lies inside a training region
+    windows = list(train_epochs)
+    seen = {(rec, start) for rec, start, _, _ in train_epochs}
+    for rec, (raw, label) in enumerate(zip(raw_recordings, recording_labels)):
+        overlap = overlap_stress if label == 1 else overlap_non_stress
+        step = max(1, math.floor(win * (1.0 - overlap)))
+        for start in range(0, raw.n_times - win + 1, step):
+            inside = any(a <= start and start + win <= b for a, b in regions.get(rec, []))
+            if inside and (rec, start) not in seen:
+                windows.append((rec, start, start + win, int(label)))
+                seen.add((rec, start))
 
-    for overlap in (overlap_non_stress, overlap_stress):
-        if not 0 <= overlap < 1:
-            raise ValueError(
-                "Each overlap ratio must satisfy 0 <= overlap < 1."
-            )
-
-    window_samples = int(epoch_length * samp_freq)
-
-    if window_samples < 1:
-        raise ValueError(
-            "epoch_length and samp_freq produce an invalid window size."
-        )
-
-    all_epochs = []
-    all_labels = []
-
-    for raw, label in zip(raw_recordings, recording_labels):
-        label = int(label)
-
-        if label not in (0, 1):
-            raise ValueError(
-                "Labels must be 0 for non-stress or 1 for stress."
-            )
-
-        overlap = (
-            overlap_stress
-            if label == 1
-            else overlap_non_stress
-        )
-
-        step = max(
-            1,
-            math.floor(
-                window_samples * (1.0 - overlap)
-            ),
-        )
-
-        n_samples = raw.n_times
-
-        if n_samples < window_samples:
-            continue
-
-        n_epochs = (
-            (n_samples - window_samples) // step
-        ) + 1
-
-        events = np.array(
-            [
-                [start_sample, 0, 1]
-                for start_sample in range(
-                    0,
-                    n_samples - window_samples + 1,
-                    step,
-                )
-            ],
-            dtype=np.int64,
-        )
-
-        # Safety check
-        if len(events) != n_epochs:
-            raise RuntimeError(
-                "Unexpected difference in calculated epoch count."
-            )
-
-        epochs = mne.Epochs(
-            raw,
-            events=events,
-            event_id={"epoch": 1},
-            tmin=0.0,
-            tmax=epoch_length - (1.0 / samp_freq),
-            baseline=None,
-            detrend=1,
-            preload=True,
-            reject_by_annotation=True,
-            verbose=False,
-        )
-
-        epoch_data = epochs.get_data().astype(
-            np.float32
-        )
-
-        # MNE output:
-        # epochs x channels x samples
-        if output_order == "time_first":
-            epoch_data = np.transpose(
-                epoch_data,
-                (0, 2, 1),
-            )
-
-        epoch_labels = np.full(
-            epoch_data.shape[0],
-            label,
-            dtype=np.int32,
-        )
-
-        all_epochs.append(epoch_data)
-        all_labels.append(epoch_labels)
-
-    if not all_epochs:
-        raise ValueError(
-            "No complete epochs could be generated "
-            "from the provided recordings."
-        )
-
-    augmented_data = np.concatenate(
-        all_epochs,
-        axis=0,
-    )
-
-    augmented_labels = np.concatenate(
-        all_labels,
-        axis=0,
-    )
-
-    return augmented_data, augmented_labels
+    # 3) cut the windows
+    X = np.stack([raw_recordings[rec].get_data(start=start, stop=stop)
+                  for rec, start, stop, _ in windows]).astype(np.float32)   # epochs x channels x samples
+    y = np.array([label for _, _, _, label in windows], dtype=np.int32)
+    if output_order == "time_first":
+        X = np.transpose(X, (0, 2, 1))                                       # epochs x samples x channels
+    return X, y
